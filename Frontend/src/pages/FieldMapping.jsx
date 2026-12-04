@@ -146,6 +146,22 @@ const FieldMapping = () => {
   const [currentDataset, setCurrentDataset] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
 
+  // Sample rows for Live Output Preview (fetched via /datasets/:id/preview since list omits row payloads)
+  const [previewState, setPreviewState] = useState({
+    datasetId: '',
+    rows: [],
+    error: null,
+  });
+  const isLoadingPreview = Boolean(selectedDatasetId) && previewState.datasetId !== selectedDatasetId;
+  const sampleRows = useMemo(() => {
+    if (previewState.datasetId === selectedDatasetId) {
+      return previewState.rows;
+    }
+    return currentDataset?.sampleRows || currentDataset?.previewData || [];
+  }, [previewState, selectedDatasetId, currentDataset]);
+  const previewError =
+    previewState.datasetId === selectedDatasetId ? previewState.error : null;
+
   // Search filter in source column list
   const [sourceSearch, setSourceSearch] = useState('');
 
@@ -266,6 +282,36 @@ const FieldMapping = () => {
       active = false;
     };
   }, [routeDatasetId, searchParams, loadDatasetState]);
+
+  // ─── Fetch Sample Preview Rows for Active Dataset ────────────────────────
+  useEffect(() => {
+    if (!selectedDatasetId) return;
+
+    let active = true;
+    datasetService
+      .getDatasetPreview(selectedDatasetId, { page: 1, limit: 15 })
+      .then((res) => {
+        if (!active) return;
+        const rows = Array.isArray(res?.rows) ? res.rows : [];
+        setPreviewState({
+          datasetId: selectedDatasetId,
+          rows,
+          error: null,
+        });
+      })
+      .catch((err) => {
+        if (!active) return;
+        setPreviewState({
+          datasetId: selectedDatasetId,
+          rows: [],
+          error: err.message || 'Unable to load sample rows for preview.',
+        });
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedDatasetId]);
 
   // Handle dataset change
   const handleSelectDataset = (datasetId) => {
@@ -563,8 +609,7 @@ const FieldMapping = () => {
 
   // Live Output Preview computed synchronously via useMemo
   const previewRows = useMemo(() => {
-    if (!currentDataset) return [];
-    const sampleRows = currentDataset.sampleRows || currentDataset.previewData || [];
+    if (!currentDataset || activeMappings.length === 0) return [];
     return sampleRows.map((row) => {
       const out = {};
       activeMappings.forEach((cfg) => {
@@ -574,7 +619,7 @@ const FieldMapping = () => {
       });
       return out;
     });
-  }, [currentDataset, activeMappings]);
+  }, [currentDataset, sampleRows, activeMappings]);
 
   // Loading state
   if (isLoading) {
@@ -1383,9 +1428,17 @@ const FieldMapping = () => {
             </div>
           </div>
 
-          {previewRows.length === 0 ? (
+          {activeMappings.length === 0 ? (
             <div className="py-16 text-center text-slate-500 text-xs font-medium">
               No transformed rows to display. Ensure connections are mapped in the workspace.
+            </div>
+          ) : isLoadingPreview && previewRows.length === 0 ? (
+            <div className="py-16 text-center text-slate-400 text-xs font-medium">
+              Loading live preview rows...
+            </div>
+          ) : previewRows.length === 0 ? (
+            <div className="py-16 text-center text-slate-500 text-xs font-medium">
+              {previewError || 'No sample rows available for this dataset.'}
             </div>
           ) : (
             <div className="overflow-x-auto rounded-2xl border border-slate-800">

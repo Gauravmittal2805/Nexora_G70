@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams, useParams } from 'react-router-dom';
 import datasetService from '../services/datasetService';
 import {
   ArrowLeft,
@@ -149,13 +149,32 @@ function BackendStatusDot({ status }) {
 
 // ─── Main Component ────────────────────────────────────────────────────────────
 const TransformationConfig = () => {
+  const { id: routeDatasetId } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
 
   // Dataset catalog
   const [datasets, setDatasets] = useState([]);
-  const [selectedDatasetId, setSelectedDatasetId] = useState(searchParams.get('datasetId') || '');
+  const [selectedDatasetId, setSelectedDatasetId] = useState(
+    routeDatasetId || searchParams.get('datasetId') || ''
+  );
   const [currentDataset, setCurrentDataset] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
+
+  // Sample rows for live preview (fetched via /datasets/:id/preview since list omits row payloads)
+  const [previewState, setPreviewState] = useState({
+    datasetId: '',
+    rows: [],
+    error: null,
+  });
+  const isLoadingPreview = Boolean(selectedDatasetId) && previewState.datasetId !== selectedDatasetId;
+  const sampleRows = useMemo(() => {
+    if (previewState.datasetId === selectedDatasetId) {
+      return previewState.rows;
+    }
+    return currentDataset?.sampleRows || [];
+  }, [previewState, selectedDatasetId, currentDataset]);
+  const previewError =
+    previewState.datasetId === selectedDatasetId ? previewState.error : null;
 
   // Selected column
   const [selectedColumn, setSelectedColumn] = useState('');
@@ -193,7 +212,7 @@ const TransformationConfig = () => {
       const list = Array.isArray(res) ? res : res.datasets || [];
       setDatasets(list);
 
-      const paramId = searchParams.get('datasetId');
+      const paramId = routeDatasetId || searchParams.get('datasetId');
       const matched = list.find((d) => d.id === paramId || d.datasetId === paramId);
       const active_ = matched || list[0] || null;
       if (active_) {
@@ -212,7 +231,44 @@ const TransformationConfig = () => {
       }
     });
     return () => { active = false; };
-  }, [searchParams]);
+  }, [routeDatasetId, searchParams]);
+
+  // ── Fetch sample preview rows for the active dataset ───────────────────────
+  useEffect(() => {
+    if (!selectedDatasetId) return;
+
+    let active = true;
+    datasetService
+      .getDatasetPreview(selectedDatasetId, { page: 1, limit: 10 })
+      .then((res) => {
+        if (!active) return;
+        const rows = Array.isArray(res?.rows) ? res.rows : [];
+        setPreviewState({
+          datasetId: selectedDatasetId,
+          rows,
+          error: null,
+        });
+        if (Array.isArray(res?.columns) && res.columns.length > 0) {
+          setCurrentDataset((prev) =>
+            prev && (!prev.columns || prev.columns.length === 0)
+              ? { ...prev, columns: res.columns }
+              : prev
+          );
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        setPreviewState({
+          datasetId: selectedDatasetId,
+          rows: [],
+          error: err.message || 'Unable to load sample rows for preview.',
+        });
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedDatasetId]);
 
   const handleSelectDataset = (id) => {
     setSelectedDatasetId(id);
@@ -261,19 +317,19 @@ const TransformationConfig = () => {
   // ── Client-side preview computation ───────────────────────────────────────
   const previewData = useMemo(() => {
     if (!currentDataset) return {};
-    const sampleRows = currentDataset.sampleRows || [];
+    const rows = sampleRows.length > 0 ? sampleRows : (currentDataset.sampleRows || []);
     const result = {};
 
     Object.entries(columnSteps).forEach(([colName, steps]) => {
       if (!steps || steps.length === 0) return;
-      const samples = sampleRows.slice(0, 8).map((row) => ({
+      const samples = rows.slice(0, 8).map((row) => ({
         original: row[colName],
         transformed: applyChain(row[colName], steps),
       }));
       result[colName] = samples;
     });
     return result;
-  }, [currentDataset, columnSteps]);
+  }, [currentDataset, sampleRows, columnSteps]);
 
   const columnsWithSteps = useMemo(
     () => Object.entries(columnSteps).filter(([, steps]) => steps && steps.length > 0),
@@ -287,6 +343,8 @@ const TransformationConfig = () => {
     setIsApplying(true);
     setBackendResult(null);
 
+    const baseRows = sampleRows.length > 0 ? sampleRows : (currentDataset?.sampleRows || []);
+
     const result = await datasetService.applyTransformations(
       selectedDatasetId,
       columnSteps,
@@ -295,13 +353,16 @@ const TransformationConfig = () => {
 
     if (result.success && !result.isOffline) {
       // Build per-column { original, transformed } pairs from returned rows
-      const sampleRows = currentDataset?.sampleRows || [];
+      const transformedRows = result.transformedRows || [];
       const colPreviews = {};
 
       columnsWithSteps.forEach(([colName]) => {
-        colPreviews[colName] = sampleRows.slice(0, result.transformedRows.length).map((orig, i) => ({
-          original: orig[colName],
-          transformed: result.transformedRows[i]?.[colName] ?? null,
+        const count = baseRows.length > 0
+          ? Math.min(baseRows.length, transformedRows.length)
+          : transformedRows.length;
+        colPreviews[colName] = Array.from({ length: count }, (_, i) => ({
+          original: baseRows[i]?.[colName] ?? null,
+          transformed: transformedRows[i]?.[colName] ?? null,
         }));
       });
 
@@ -310,10 +371,9 @@ const TransformationConfig = () => {
       showNotif('success', `Transformations applied via backend — ${result.count} rows processed.`);
     } else {
       // Offline fallback: apply client-side
-      const sampleRows = currentDataset?.sampleRows || [];
       const colPreviews = {};
       columnsWithSteps.forEach(([colName, steps]) => {
-        colPreviews[colName] = sampleRows.slice(0, 8).map((row) => ({
+        colPreviews[colName] = baseRows.slice(0, 8).map((row) => ({
           original: row[colName],
           transformed: applyChain(row[colName], steps),
         }));
@@ -815,7 +875,11 @@ const TransformationConfig = () => {
                     <h2 className="text-sm font-bold text-white">
                       Live Preview — <span className="font-mono text-indigo-300">{selectedColumn}</span>
                     </h2>
-                    <span className="text-xs text-slate-400 ml-auto">Client-side · {previewData[selectedColumn]?.length} rows</span>
+                    <span className="text-xs text-slate-400 ml-auto">
+                      {isLoadingPreview
+                        ? 'Loading sample rows…'
+                        : `Client-side · ${previewData[selectedColumn]?.length} rows`}
+                    </span>
                   </div>
 
                   <div className="overflow-x-auto rounded-2xl border border-slate-800">
@@ -829,30 +893,45 @@ const TransformationConfig = () => {
                         </tr>
                       </thead>
                       <tbody>
-                        {previewData[selectedColumn].map((row, i) => {
-                          const changed = String(row.original) !== String(row.transformed);
-                          const isNull = row.transformed === null;
-                          return (
-                            <tr key={i} className={`border-b border-slate-800/50 ${changed ? 'bg-indigo-950/10' : ''}`}>
-                              <td className="px-4 py-2.5 text-slate-600 font-mono">{i + 1}</td>
-                              <td className="px-4 py-2.5 font-mono text-slate-300">
-                                {row.original === null || row.original === undefined
-                                  ? <span className="text-slate-600 italic">null</span>
-                                  : String(row.original)}
-                              </td>
-                              <td className={`px-4 py-2.5 font-mono font-bold ${isNull ? 'text-rose-400 italic' : changed ? 'text-cyan-300' : 'text-slate-400'}`}>
-                                {isNull ? 'null' : String(row.transformed)}
-                              </td>
-                              <td className="px-4 py-2.5">
-                                {changed
-                                  ? <span className="inline-flex items-center space-x-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-950 text-indigo-300 border border-indigo-500/40">
-                                      <Zap className="w-2.5 h-2.5" /><span>Modified</span>
-                                    </span>
-                                  : <span className="text-slate-600 text-[10px]">—</span>}
-                              </td>
-                            </tr>
-                          );
-                        })}
+                        {isLoadingPreview && previewData[selectedColumn].length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="px-4 py-6 text-center text-slate-400 text-xs">
+                              Loading sample rows…
+                            </td>
+                          </tr>
+                        ) : previewData[selectedColumn].length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="px-4 py-6 text-center text-slate-500 text-xs">
+                              {previewError || 'No sample rows available for this dataset.'}
+                            </td>
+                          </tr>
+                        ) : (
+                          previewData[selectedColumn].map((row, i) => {
+                            const origNull = row.original === null || row.original === undefined;
+                            const isNull = row.transformed === null || row.transformed === undefined;
+                            const changed = (origNull ? null : String(row.original)) !== (isNull ? null : String(row.transformed));
+                            return (
+                              <tr key={i} className={`border-b border-slate-800/50 ${changed ? 'bg-indigo-950/10' : ''}`}>
+                                <td className="px-4 py-2.5 text-slate-600 font-mono">{i + 1}</td>
+                                <td className="px-4 py-2.5 font-mono text-slate-300">
+                                  {origNull
+                                    ? <span className="text-slate-600 italic">null</span>
+                                    : String(row.original)}
+                                </td>
+                                <td className={`px-4 py-2.5 font-mono font-bold ${isNull ? 'text-rose-400 italic' : changed ? 'text-cyan-300' : 'text-slate-400'}`}>
+                                  {isNull ? 'null' : String(row.transformed)}
+                                </td>
+                                <td className="px-4 py-2.5">
+                                  {changed
+                                    ? <span className="inline-flex items-center space-x-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-950 text-indigo-300 border border-indigo-500/40">
+                                        <Zap className="w-2.5 h-2.5" /><span>Modified</span>
+                                      </span>
+                                    : <span className="text-slate-600 text-[10px]">—</span>}
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
                       </tbody>
                     </table>
                   </div>
@@ -1030,20 +1109,30 @@ const TransformationConfig = () => {
                         </tr>
                       </thead>
                       <tbody>
-                        {rows.slice(0, 5).map((row, i) => {
-                          const changed = String(row.original) !== String(row.transformed);
-                          return (
-                            <tr key={i} className={`border-b border-slate-800/40 ${changed ? 'bg-indigo-950/10' : ''}`}>
-                              <td className="px-4 py-2 text-slate-600 font-mono">{i + 1}</td>
-                              <td className="px-4 py-2 font-mono text-slate-300">
-                                {row.original === null ? <span className="text-slate-600 italic">null</span> : String(row.original)}
-                              </td>
-                              <td className={`px-4 py-2 font-mono font-bold ${row.transformed === null ? 'text-rose-400 italic' : changed ? 'text-cyan-300' : 'text-slate-400'}`}>
-                                {row.transformed === null ? 'null' : String(row.transformed)}
-                              </td>
-                            </tr>
-                          );
-                        })}
+                        {rows.length === 0 ? (
+                          <tr>
+                            <td colSpan={3} className="px-4 py-4 text-center text-slate-500 text-xs">
+                              {isLoadingPreview ? 'Loading sample rows…' : (previewError || 'No sample rows available.')}
+                            </td>
+                          </tr>
+                        ) : (
+                          rows.slice(0, 5).map((row, i) => {
+                            const origNull = row.original === null || row.original === undefined;
+                            const isNull = row.transformed === null || row.transformed === undefined;
+                            const changed = (origNull ? null : String(row.original)) !== (isNull ? null : String(row.transformed));
+                            return (
+                              <tr key={i} className={`border-b border-slate-800/40 ${changed ? 'bg-indigo-950/10' : ''}`}>
+                                <td className="px-4 py-2 text-slate-600 font-mono">{i + 1}</td>
+                                <td className="px-4 py-2 font-mono text-slate-300">
+                                  {origNull ? <span className="text-slate-600 italic">null</span> : String(row.original)}
+                                </td>
+                                <td className={`px-4 py-2 font-mono font-bold ${isNull ? 'text-rose-400 italic' : changed ? 'text-cyan-300' : 'text-slate-400'}`}>
+                                  {isNull ? 'null' : String(row.transformed)}
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
                       </tbody>
                     </table>
                   </div>
