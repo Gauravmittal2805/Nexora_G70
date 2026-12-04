@@ -675,7 +675,7 @@ export const datasetService = {
    *
    * On network failure, returns { success: false, isOffline: true }.
    */
-  applyTransformations: async (id, columnSteps, _sampleSize = 10) => {
+  applyTransformations: async (id, columnSteps, sampleSize = 10) => {
     // Build the config.columns format the backend engine understands
     // columnSteps: { [colName]: [{ id, transformId, params }] }
     const columns = {};
@@ -704,6 +704,7 @@ export const datasetService = {
       const res = await api.post(`/datasets/${id}/transform`, {
         useMapping: false,
         projectToTarget: false,
+        limit: sampleSize,
         config: { columns },
       });
 
